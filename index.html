@@ -242,7 +242,10 @@
                         <h3 class="font-extrabold text-morandi-dark text-sm flex items-center gap-1.5">
                             <i class="fa-solid fa-pen-to-square text-morandi-clay"></i> 確認與編輯發票
                         </h3>
-                        <button onclick="resetScanner()" class="text-xs font-bold text-morandi-rose hover:underline">取消重拍</button>
+                        <div class="flex gap-3">
+                            <button id="rotate-photo" onclick="rotateAndScan()" class="hidden text-xs font-bold text-morandi-clay hover:underline">轉 90° 重讀</button>
+                            <button onclick="resetScanner()" class="text-xs font-bold text-morandi-rose hover:underline">取消重拍</button>
+                        </div>
                     </div>
 
                     <div class="grid grid-cols-2 gap-3">
@@ -307,6 +310,7 @@
                         </div>
                     </div>
 
+                    <p id="total-review" aria-live="polite" class="hidden text-sm font-bold"></p>
                     <button id="btn-save-receipt" onclick="saveReceipt()" class="w-full py-3.5 bg-morandi-sage hover:bg-morandi-sageDark text-white rounded-xl font-bold text-sm shadow-md shadow-[#4E6B5A]/20 flex items-center justify-center gap-2 transition-all active:scale-[0.98]">
                         <i class="fa-solid fa-book"></i> 確認無誤，存入帳本
                     </button>
@@ -468,11 +472,15 @@
     <!-- Firebase SDK & 核心邏輯 -->
     <script type="module">
         import { openLocalStore, openCloudStore } from './receipt-store.js';
+        import { receiptCanvas, rotatedImage } from './thermal-print.js';
         import { recognizeReceipt, parseReceipt } from './receipt-ocr.js';
 
         let ledger;
         let scanController;
         let photoUrl;
+        let activePhoto;
+        let quarterTurns = 0;
+        let expectedReceiptTotal = null;
         let allReceipts = [];
         let editorItems = [];
         let priceChartInstance = null;
@@ -1045,22 +1053,22 @@
             const image = new Image();
             image.src = url;
             await image.decode();
-            const scale = Math.min(1, 3600 / Math.max(image.width, image.height), Math.sqrt(6000000 / (image.width * image.height)));
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(image.width * scale));
-            canvas.height = Math.max(1, Math.round(image.height * scale));
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = 'white';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-            return canvas;
+            return receiptCanvas(quarterTurns ? rotatedImage(image, quarterTurns*Math.PI/2) : image);
         }
 
         window.handleImageSelected = async function(event) {
             const file = event.target.files?.[0];
             if (!file) return;
             event.target.value = '';
+            await scanPhoto(file, 0);
+        };
+
+        window.rotateAndScan = () => activePhoto && scanPhoto(activePhoto, (quarterTurns+1)%4);
+
+        async function scanPhoto(file, turns) {
             resetScanner();
+            activePhoto = file;
+            quarterTurns = turns;
             const controller = new AbortController();
             scanController = controller;
             const status = document.getElementById('ocr-status');
@@ -1077,14 +1085,20 @@
                 document.getElementById('preview-img-loading').src = photoUrl;
                 document.getElementById('preview-img-loading-wrap').classList.remove('hidden');
                 document.getElementById('review-photo').src = photoUrl;
-                rawText = await recognizeReceipt(image, controller.signal, update => {
+                const reading = await recognizeReceipt(image, controller.signal, update => {
                     if (update.status === 'recognizing text') status.textContent = '正在讀取文字 ' + Math.round(update.progress * 100) + '%';
                 });
                 if (controller.signal.aborted) return;
                 const stores = Array.from(document.querySelectorAll('#costco-stores option'), option => option.value);
-                const data = parseReceipt(rawText, stores);
+                rawText = reading.text;
+                const knownNames = new Map(buildProductCatalog().filter(p => p.itemCode).map(p => [p.itemCode,p.name]));
+                const data = parseReceipt(reading, stores, knownNames);
+                expectedReceiptTotal = data.printedTotal;
                 openEditorWithData(data);
-                setScanNotice(data.items.length ? '請對照原始照片，確認品項、數量與金額後儲存。' : '未找到完整商品列，請對照照片手動補上品項及金額。');
+                const messages = [...data.warnings];
+                if (!data.date) messages.push('請補上消費日期。');
+                messages.push(data.items.length ? '請核對品項及折扣後儲存。' : '未找到完整商品列，請對照原圖補上品項及金額。');
+                setScanNotice(messages.join(' '));
             } catch (error) {
                 if (controller.signal.aborted) return;
                 openEditorWithData({ items: [] });
@@ -1094,6 +1108,7 @@
                     const review = document.getElementById('ocr-review');
                     review.classList.toggle('hidden', !decoded);
                     review.open = false;
+                    document.getElementById('rotate-photo').classList.toggle('hidden', !decoded);
                     document.getElementById('review-text').textContent = rawText || '沒有讀到文字';
                     scanController = null;
                 }
@@ -1110,6 +1125,7 @@
             document.getElementById('edit-invoice-no').value = data.invoiceNo || '';
 
             editorItems = (data.items || []).map(item => ({
+                reviewNote: item.reviewNote || '',
                 itemCode: item.itemCode || '',
                 name: item.name || '',
                 qty: Number(item.qty) || 1,
@@ -1131,6 +1147,10 @@
         };
 
         window.resetScanner = function() {
+            activePhoto = null;
+            quarterTurns = 0;
+            expectedReceiptTotal = null;
+            document.getElementById('rotate-photo').classList.add('hidden');
             scanController?.abort();
             scanController = null;
             if (photoUrl) URL.revokeObjectURL(photoUrl);
@@ -1169,13 +1189,14 @@
                 const unitPrice = item.qty > 0 ? Math.round((finalPrice / item.qty) * 10) / 10 : finalPrice;
                 return `
                     <div class="p-3 bg-morandi-cream rounded-xl border border-morandi-beige relative space-y-2.5">
+                        ${item.reviewNote ? '<p class="text-xs font-bold text-morandi-rose">' + escapeHtml(item.reviewNote) + '</p>' : ''}
                         <button onclick="removeEditorItem(${idx})" class="absolute top-2 right-2 text-morandi-taupe hover:text-morandi-rose p-1" title="刪除">
                             <i class="fa-solid fa-xmark text-sm"></i>
                         </button>
                         <div class="grid grid-cols-3 gap-2 pr-6">
                             <div class="col-span-1">
-                                <label class="text-[10px] text-morandi-dark font-extrabold">商品代號 *</label>
-                                <input type="text" value="${escapeHtml(item.itemCode)}" oninput="updateEditorItem(${idx}, 'itemCode', this.value)" placeholder="113289" class="w-full px-2.5 py-1.5 text-xs font-mono font-bold bg-[#C4AF82]/20 border border-morandi-sand rounded-lg text-morandi-dark focus:outline-none focus:ring-2 focus:ring-morandi-clay/40">
+                                <label class="text-[10px] text-morandi-dark font-extrabold">商品代號（6 碼）</label>
+                                <input type="text" value="${escapeHtml(item.itemCode)}" oninput="updateEditorItem(${idx}, 'itemCode', this.value)" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" placeholder="113289" class="w-full px-2.5 py-1.5 text-xs font-mono font-bold bg-[#C4AF82]/20 border border-morandi-sand rounded-lg text-morandi-dark focus:outline-none focus:ring-2 focus:ring-morandi-clay/40">
                             </div>
                             <div class="col-span-2">
                                 <label class="text-[10px] text-morandi-taupe font-extrabold">商品名稱 *</label>
@@ -1215,6 +1236,13 @@
             document.getElementById('editor-original-total').textContent = `$${orig.toLocaleString()}`;
             document.getElementById('editor-discount-total').textContent = `-$${disc.toLocaleString()}`;
             document.getElementById('editor-final-total').textContent = `$${Math.max(0, orig - disc).toLocaleString()}`;
+            const check = document.getElementById('total-review');
+            check.classList.toggle('hidden', expectedReceiptTotal == null);
+            if (expectedReceiptTotal != null) {
+                const agrees = Math.abs(orig - disc - expectedReceiptTotal) < .01;
+                check.textContent = '收據總額 $' + expectedReceiptTotal.toLocaleString() + (agrees ? '，與品項加總相符。' : '，與目前品項加總不同，請對照原圖。');
+                check.classList.toggle('text-morandi-rose', !agrees);
+            }
         }
 
         window.saveReceipt = async function() {
@@ -1222,6 +1250,19 @@
             if (!document.getElementById('edit-date').value) {
                 document.getElementById('edit-date').focus();
                 return showToast('請確認發票日期', 'error');
+            }
+            for (const [index, item] of editorItems.entries()) {
+                const code=String(item.itemCode || '').normalize('NFKC').trim();
+                if (code && !/^\d{6}$/.test(code)) {
+                    document.querySelectorAll('#editor-items-list input[inputmode="numeric"]')[index]?.focus();
+                    return showToast('商品代號請填六位數字，看不清楚可留白。', 'error');
+                }
+                if (!item.name.trim() && (code || item.originalPrice || item.discount)) {
+                    return showToast('請補上品名，或移除不需要的品項。', 'error');
+                }
+                if (item.discount < 0 || item.originalPrice < 0 || item.discount > item.originalPrice) {
+                    return showToast('請核對商品原價和折扣金額。', 'error');
+                }
             }
             const validItems = editorItems
                 .filter(i => i.name.trim() !== '')
@@ -1231,7 +1272,7 @@
                     const discount = Math.max(0, Number(i.discount) || 0);
                     const finalPrice = Math.max(0, originalPrice - discount);
                     return {
-                        itemCode: normalizeCode(i.itemCode),
+                        itemCode: String(i.itemCode || '').normalize('NFKC').trim(),
                         name: i.name.trim(),
                         qty,
                         originalPrice,
